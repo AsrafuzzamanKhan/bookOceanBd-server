@@ -4,7 +4,7 @@ const compression = require("compression"); // Added for speed
 const { ObjectId, MongoClient, ServerApiVersion } = require("mongodb");
 const jwt = require("jsonwebtoken");
 require("dotenv").config();
-const { initFirebaseAdminLite } = require("./firebaseAdminLite");
+const { initFirebaseAdminLite, verifyFirebaseIdToken } = require("./firebaseAdminLite");
 const { sendOrderStatusEmail, sendNewOrderAdminEmail, sendPasswordResetEmail, sendVerificationEmail, shortInvoiceId } = require("./mailer");
 const { syncGoogleSheet, LOW_STOCK_THRESHOLD } = require("./googleSheetSync");
 
@@ -37,12 +37,16 @@ function clampDiscountPercent(raw) {
 // Generate new private key, base64-encoded onto one line. Everything that
 // depends on this (just /auth/forgot-password) no-ops safely if it isn't set.
 let firebaseAuth = null;
+// used to verify Firebase ID tokens in POST /jwt - taken from the service
+// account if present, otherwise from FIREBASE_PROJECT_ID
+let firebaseProjectId = process.env.FIREBASE_PROJECT_ID || null;
 if (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64) {
   try {
     const serviceAccount = JSON.parse(
       Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64, "base64").toString("utf8")
     );
     firebaseAuth = initFirebaseAdminLite(serviceAccount);
+    firebaseProjectId = firebaseProjectId || serviceAccount.project_id;
   } catch (err) {
     console.error("[firebase-admin-lite] failed to parse FIREBASE_SERVICE_ACCOUNT_BASE64:", err.message);
   }
@@ -52,6 +56,63 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64) {
 
 const app = express();
 const port = process.env.PORT || 5000;
+
+// Express 4 doesn't catch errors thrown by async route handlers - one bad
+// request (e.g. an invalid id passed to new ObjectId()) became an unhandled
+// rejection, which crashes the whole Node 22 process. Wrap every handler so
+// those errors go to the error handler at the bottom of this file instead.
+const wrapAsync = (fn) =>
+  typeof fn !== "function" || fn.length === 4
+    ? fn
+    : (req, res, next) => {
+        try {
+          const result = fn(req, res, next);
+          if (result && typeof result.then === "function") result.catch(next);
+        } catch (err) {
+          next(err);
+        }
+      };
+for (const method of ["get", "post", "put", "patch", "delete"]) {
+  const original = app[method].bind(app);
+  app[method] = (path, ...handlers) =>
+    handlers.length === 0 ? original(path) : original(path, ...handlers.map(wrapAsync));
+}
+
+// Same calculation the frontend uses (BookCard.jsx / BookDetails.jsx), done
+// here so an order's prices come from the database, not from the browser.
+function bookDiscountPrice(book) {
+  const price = Number(book?.price) || 0;
+  const discountPercent = book?.discount ?? 5;
+  return parseInt(price - (price * discountPercent) / 100);
+}
+
+// Copy of Checkout.jsx's delivery-charge logic, so the server decides the
+// delivery charge instead of trusting the number the browser sent.
+const NORMAL_DELIVERY_CHARGE = { dhaka: 80, outside: 100 };
+const HEAVY_DELIVERY_CHARGE = { dhaka: 100, outside: 120 };
+const HEAVY_ORDER_THRESHOLD_GRAMS = 2000;
+const FALLBACK_BOOK_WEIGHT_GRAMS = 350;
+function parseWeightToGrams(raw) {
+  if (!raw) return 0;
+  const text = raw.toString().replace(/[\u200e\u200f\u202a-\u202e]/g, "").trim();
+  if (!text) return 0;
+  if (/\bcm\b|\bmm\b|\bx\b/i.test(text)) return 0;
+  let grams = 0;
+  let matched = false;
+  for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*kg\b/gi)) { grams += parseFloat(m[1]) * 1000; matched = true; }
+  for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*g\b/gi)) { grams += parseFloat(m[1]); matched = true; }
+  for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*pounds?\b/gi)) { grams += parseFloat(m[1]) * 453.592; matched = true; }
+  for (const m of text.matchAll(/(\d+(?:\.\d+)?)\s*ounces?\b/gi)) { grams += parseFloat(m[1]) * 28.3495; matched = true; }
+  if (!matched) {
+    const bare = text.match(/(\d+(?:\.\d+)?)/);
+    if (bare) grams = parseFloat(bare[1]);
+  }
+  return grams;
+}
+
+const isNonEmptyString = (v) => typeof v === "string" && v.trim() !== "";
+const toObjectIds = (ids) =>
+  (Array.isArray(ids) ? ids : []).filter((id) => typeof id === "string" && ObjectId.isValid(id)).map((id) => new ObjectId(id));
 
 // middleware
 app.use(compression()); // Compresses JSON data for faster loading
@@ -86,7 +147,7 @@ const verifyJWT = (req, res, next) => {
   const token = authorization.split(" ")[1];
   // verify a token symmetric
   jwt.verify(token, process.env.ACCESS_TOKEN_SECRET, (err, decoded) => {
-    if (err) {
+    if (err || typeof decoded?.email !== "string") {
       return res
         .status(401)
         .send({ error: true, message: "unauthorized access" });
@@ -113,6 +174,28 @@ async function run() {
     const ordersCollection = client.db("bookOceanBdDB").collection("orders");
     const reviewsCollection = client.db("bookOceanBdDB").collection("reviews");
     const notificationsCollection = client.db("bookOceanBdDB").collection("notifications");
+    const emailRateLimitsCollection = client.db("bookOceanBdDB").collection("emailRateLimits");
+    // rows delete themselves after an hour (MongoDB TTL index)
+    emailRateLimitsCollection
+      .createIndex({ createdAt: 1 }, { expireAfterSeconds: 3600 })
+      .catch((err) => console.error("Failed to create emailRateLimits TTL index:", err));
+
+    // Limits the public email endpoints so nobody can use them to flood an
+    // inbox (or get our Gmail sending account suspended). Stored in MongoDB
+    // rather than memory because each Vercel instance has its own memory.
+    const EMAIL_LIMIT_PER_ADDRESS = 3; // per hour
+    const EMAIL_LIMIT_PER_IP = 10; // per hour
+    const isEmailRateLimited = async (kind, email, req) => {
+      const ip = (req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").toString().split(",")[0].trim();
+      const since = new Date(Date.now() - 60 * 60 * 1000);
+      const [byEmail, byIp] = await Promise.all([
+        emailRateLimitsCollection.countDocuments({ kind, email, createdAt: { $gt: since } }),
+        emailRateLimitsCollection.countDocuments({ kind, ip, createdAt: { $gt: since } }),
+      ]);
+      if (byEmail >= EMAIL_LIMIT_PER_ADDRESS || byIp >= EMAIL_LIMIT_PER_IP) return true;
+      await emailRateLimitsCollection.insertOne({ kind, email, ip, createdAt: new Date() });
+      return false;
+    };
 
     // creates an in-app notification for the navbar bell (see GET /notifications
     // below). Best-effort - a failed insert must never fail the order-status
@@ -144,8 +227,10 @@ async function run() {
     const notifyAdmins = async ({ title, message, type, link }) => {
       try {
         const admins = await usersCollection.find({ role: "admin" }, { projection: { email: 1 } }).toArray();
+        // de-duplicated - a duplicate user record must not mean a duplicate notification
+        const adminEmails = [...new Set(admins.map((a) => a.email).filter(Boolean))];
         await Promise.all(
-          admins.map((admin) => createNotification({ email: admin.email, title, message, type, link }))
+          adminEmails.map((email) => createNotification({ email, title, message, type, link }))
         );
       } catch (err) {
         console.error(`Failed to notify admins (${type}):`, err);
@@ -154,9 +239,20 @@ async function run() {
 
     // jwt
     // const age = 1000 * 60 * 60 * 24 * 7;
-    app.post("/jwt", (req, res) => {
-      const user = req.body;
-      const token = jwt.sign(user, process.env.ACCESS_TOKEN_SECRET, {
+    // Exchanges a Firebase ID token for this app's own JWT. Used to sign
+    // whatever email the client sent with no check at all - anyone could
+    // POST { email: "<admin's email>" } and get a working admin token. Now
+    // the browser must send its Firebase ID token (user.getIdToken()), which
+    // is verified against Google's keys; the email comes from that token.
+    app.post("/jwt", async (req, res) => {
+      let decoded;
+      try {
+        decoded = await verifyFirebaseIdToken(req.body?.idToken, firebaseProjectId);
+      } catch (err) {
+        console.warn("[jwt] rejected id token:", err.message);
+        return res.status(401).send({ error: true, message: "unauthorized access" });
+      }
+      const token = jwt.sign({ email: decoded.email }, process.env.ACCESS_TOKEN_SECRET, {
         expiresIn: "1h",
       });
       res.send({ token });
@@ -177,8 +273,11 @@ async function run() {
         message: "If an account exists for this email, a reset link has been sent.",
       };
 
-      if (!email) {
+      if (!isNonEmptyString(email)) {
         return res.status(400).send({ error: true, message: "email is required" });
+      }
+      if (await isEmailRateLimited("forgot-password", email.trim().toLowerCase(), req)) {
+        return res.status(429).send({ error: true, message: "Too many requests. Please try again in an hour." });
       }
       if (!firebaseAuth) {
         console.error("[forgot-password] firebase-admin not configured, cannot generate reset link");
@@ -208,8 +307,11 @@ async function run() {
         message: "If an account exists for this email, a verification link has been sent.",
       };
 
-      if (!email) {
+      if (!isNonEmptyString(email)) {
         return res.status(400).send({ error: true, message: "email is required" });
+      }
+      if (await isEmailRateLimited("send-verification-email", email.trim().toLowerCase(), req)) {
+        return res.status(429).send({ error: true, message: "Too many requests. Please try again in an hour." });
       }
       if (!firebaseAuth) {
         console.error("[send-verification-email] firebase-admin not configured, cannot generate verification link");
@@ -227,10 +329,16 @@ async function run() {
 
     // Warning : use verifyJWT before middle were verify admin middlewere
 
+    // email lookups ignore upper/lower case - Firebase always gives a
+    // lowercase email, but older user records may have been saved as typed
+    // (e.g. "Admin@Gmail.com"), which would otherwise never match
+    const EMAIL_COLLATION = { locale: "en", strength: 2 };
+
+    // Admin access is decided ONLY by role: "admin" on the user's record in
+    // the database - never by anything the browser sends.
     const verifyAdmin = async (req, res, next) => {
       const email = req.decoded.email;
-      const query = { email: email };
-      const user = await usersCollection.findOne(query);
+      const user = await usersCollection.findOne({ email }, { collation: EMAIL_COLLATION });
       if (user?.role !== "admin") {
         return res
           .status(403)
@@ -249,7 +357,9 @@ async function run() {
     // only via PATCH /users/admin/:id (verifyAdmin-protected).
     app.post("/users", async (req, res) => {
       const { name, email, photoURL } = req.body;
-      if (!email) {
+      // must be a plain string - an object like { "$ne": null } would turn the
+      // lookup below into a database query instead of an exact match
+      if (!isNonEmptyString(email)) {
         return res.status(400).send({ error: true, message: "email is required" });
       }
       const existingUser = await usersCollection.findOne({ email });
@@ -319,11 +429,10 @@ async function run() {
     // check admin
     app.get("/users/admin/:email", verifyJWT, async (req, res) => {
       const email = req.params.email;
-      if (req.decoded.email !== email) {
+      if (req.decoded.email.toLowerCase() !== String(email).toLowerCase()) {
         return res.send({ admin: false });
       }
-      const query = { email: email };
-      const user = await usersCollection.findOne(query);
+      const user = await usersCollection.findOne({ email: req.decoded.email }, { collation: EMAIL_COLLATION });
       const result = { admin: user?.role === "admin" };
       res.send(result);
     });
@@ -514,15 +623,38 @@ async function run() {
     });
 
     // banner
+    // How many banners of each type the home page keeps. Adding a new one
+    // automatically removes the oldest of that type, so the hero slider
+    // always has at most 5 slides and the promo column at most 2 tiles.
+    const BANNER_LIMITS = { hero: 5, promo: 2 };
+
+    // newest first, so a just-added banner is the first one shown
     app.get("/banners", async (req, res) => {
-      const result = await bannersCollection.find().toArray();
+      const result = await bannersCollection.find().sort({ _id: -1 }).toArray();
       res.send(result);
     });
-    // post  banner
+    // post banner - then trim that type back down to its limit, oldest first
+    // (ObjectId _ids contain the creation time, so sorting by _id is
+    // oldest-to-newest, including banners added before createdAt existed)
     app.post("/banners", verifyJWT, verifyAdmin, async (req, res) => {
-      const query = req.body;
-      const result = await bannersCollection.insertOne(query);
-      res.send(result);
+      const banner = req.body || {};
+      const limit = BANNER_LIMITS[banner.promo];
+      if (!limit) {
+        return res.status(400).send({ error: true, message: 'type must be "hero" or "promo"' });
+      }
+      const result = await bannersCollection.insertOne({ ...banner, createdAt: new Date() });
+
+      const sameType = await bannersCollection
+        .find({ promo: banner.promo }, { projection: { _id: 1, name: 1 } })
+        .sort({ _id: -1 })
+        .toArray();
+      const toRemove = sameType.slice(limit);
+      let removed = [];
+      if (toRemove.length > 0) {
+        await bannersCollection.deleteMany({ _id: { $in: toRemove.map((b) => b._id) } });
+        removed = toRemove.map((b) => b.name);
+      }
+      res.send({ ...result, removed, limit });
     });
 
     // delete banner
@@ -543,6 +675,9 @@ async function run() {
     // requires login and the item is always filed under the caller's own
     // email, ignoring whatever the client sent.
     app.post("/carts", verifyJWT, async (req, res) => {
+      if (typeof req.body?.bookId !== "string" || !ObjectId.isValid(req.body.bookId)) {
+        return res.status(400).send({ error: true, message: "invalid book id" });
+      }
       const item = { ...req.body, email: req.decoded.email };
       const query = { bookId: item.bookId, email: item.email };
       const existing = await cartCollection.findOne(query);
@@ -589,7 +724,7 @@ async function run() {
     app.get("/carts", verifyJWT, async (req, res) => {
       const email = req.query.email;
       if (!email) {
-        res.send([]);
+        return res.send([]);
       }
 
       const decodedEmail = req.decoded.email;
@@ -628,24 +763,6 @@ async function run() {
 
     // payment
 
-    app.post("/create-payment-intent", verifyJWT, async (req, res) => {
-      const { price } = req.body;
-
-      const amount = parseInt(price * 100);
-      console.log(price, amount);
-      // Create a PaymentIntent with the order amount and currency
-      const paymentIntent = await stripe.paymentIntents.create({
-        amount: amount,
-        currency: "usd",
-        // In the latest version of the API, specifying the `automatic_payment_methods` parameter is optional because Stripe enables its functionality by default.
-        payment_method_types: ["card"],
-      });
-
-      res.send({
-        clientSecret: paymentIntent.client_secret,
-      });
-    });
-
     // payment collection
 
     // was inserting req.body.email verbatim - anyone logged in could place
@@ -654,29 +771,138 @@ async function run() {
     // Order History). Forced to the caller's own email, same fix as the
     // cart-spoofing issue above.
     app.post("/orders", verifyJWT, async (req, res) => {
-      const orders = { ...req.body, email: req.decoded.email };
-      const insertResult = await ordersCollection.insertOne(orders);
+      const email = req.decoded.email;
+      const body = req.body || {};
 
-      const query = {
-        _id: { $in: orders.cartItems.map((id) => new ObjectId(id)) },
+      // Retry protection: Checkout.jsx sends one clientOrderId per checkout.
+      // If the same order arrives again (double click, network retry after
+      // the first request already went through), return the existing order
+      // instead of creating a second one and emailing everyone twice.
+      const clientOrderId = isNonEmptyString(body.clientOrderId) ? body.clientOrderId.slice(0, 100) : null;
+      if (clientOrderId) {
+        const existingOrder = await ordersCollection.findOne({ clientOrderId, email });
+        if (existingOrder) {
+          return res.send({ insertResult: { insertedId: existingOrder._id }, duplicate: true });
+        }
+      }
+
+      // only the 4 shipping fields, as strings
+      const raw = body.data || {};
+      const data = {
+        name: isNonEmptyString(raw.name) ? raw.name.trim().slice(0, 200) : "",
+        phone: isNonEmptyString(raw.phone) ? raw.phone.trim().slice(0, 30) : "",
+        address: isNonEmptyString(raw.address) ? raw.address.trim().slice(0, 1000) : "",
+        area: raw.area === "outside" ? "outside" : raw.area === "dhaka" ? "dhaka" : "",
       };
-      const deleteResult = await cartCollection.deleteMany(query);
-      console.log(insertResult, deleteResult);
+      if (!data.name || !data.phone || !data.address || !data.area) {
+        return res.status(400).send({ error: true, message: "name, phone, address and delivery area are required" });
+      }
+
+      const cartIds = toObjectIds(body.cartItems);
+      if (cartIds.length === 0) {
+        return res.status(400).send({ error: true, message: "cart is empty" });
+      }
+
+      // Claim this user's cart lines for this order in one atomic step. If two
+      // requests for the same cart arrive at once, each line can only be
+      // claimed by one of them, so the second request gets nothing and stops
+      // here - no second order, no second set of emails.
+      const claimId = new ObjectId().toString();
+      await cartCollection.updateMany(
+        { _id: { $in: cartIds }, email, orderClaim: { $exists: false } },
+        { $set: { orderClaim: claimId } }
+      );
+      const cartLines = await cartCollection.find({ orderClaim: claimId }).toArray();
+      if (cartLines.length === 0) {
+        return res.status(409).send({ error: true, message: "This order has already been placed." });
+      }
+      const releaseClaim = () =>
+        cartCollection.updateMany({ orderClaim: claimId }, { $unset: { orderClaim: "" } }).catch(() => {});
+
+      let insertResult;
+      let order;
+      try {
+        // prices, names and weights come from the database, not the browser
+        const books = await booksCollection
+          .find({ _id: { $in: toObjectIds(cartLines.map((line) => line.bookId)) } })
+          .toArray();
+        const bookById = new Map(books.map((b) => [b._id.toString(), b]));
+
+        const cart = [];
+        for (const line of cartLines) {
+          const book = bookById.get(String(line.bookId));
+          if (!book) {
+            await releaseClaim();
+            return res.status(400).send({ error: true, message: `"${line.name || "A book"}" is no longer available.` });
+          }
+          const { orderClaim, ...lineFields } = line;
+          cart.push({
+            ...lineFields,
+            name: book.name,
+            author: book.author,
+            category: book.category,
+            price: book.price,
+            discountPrice: bookDiscountPrice(book),
+            quantity: Math.max(1, parseInt(line.quantity, 10) || 1),
+          });
+        }
+
+        const total = cart.reduce((sum, item) => sum + item.discountPrice * item.quantity, 0);
+        const orderQuantity = cart.reduce((sum, item) => sum + item.quantity, 0);
+        const totalWeightGrams = cart.reduce((sum, item) => {
+          const perCopy = parseWeightToGrams(bookById.get(String(item.bookId))?.itemWeight) || FALLBACK_BOOK_WEIGHT_GRAMS;
+          return sum + perCopy * item.quantity;
+        }, 0);
+        const isHeavyOrder = totalWeightGrams > HEAVY_ORDER_THRESHOLD_GRAMS;
+        const deliveryCharge = (isHeavyOrder ? HEAVY_DELIVERY_CHARGE : NORMAL_DELIVERY_CHARGE)[data.area];
+
+        // date is the customer's local time shown on invoices
+        // ('yyyy-MM-dd HH:mm:ss'); fall back to server time if malformed
+        const date =
+          typeof body.date === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(body.date)
+            ? body.date
+            : new Date().toISOString().replace("T", " ").slice(0, 19);
+
+        order = {
+          cart,
+          orderQuantity,
+          total,
+          deliveryCharge,
+          totalAmount: total + deliveryCharge,
+          data,
+          date,
+          email,
+          totalWeightGrams,
+          isHeavyOrder,
+          cartItems: cart.map((item) => item._id.toString()),
+          itemNames: cart.map((item) => item.name),
+          bookItems: cart.map((item) => item.bookId),
+          status: "pending", // always - a customer can't create an already-approved/delivered order
+          createdAt: new Date(),
+          ...(clientOrderId ? { clientOrderId } : {}),
+        };
+        insertResult = await ordersCollection.insertOne(order);
+      } catch (err) {
+        await releaseClaim();
+        throw err;
+      }
+
+      const deleteResult = await cartCollection.deleteMany({ orderClaim: claimId });
+      const placedOrder = { ...order, _id: insertResult.insertedId };
 
       // notify admins so they can review and approve/cancel the order -
       // looked up by role rather than a hardcoded address, so it automatically
       // covers anyone promoted to admin via AllUsers.jsx
       try {
-        const admins = await usersCollection.find({ role: "admin" }).toArray();
-        const adminEmails = admins.map((a) => a.email);
-        await sendNewOrderAdminEmail(adminEmails, { ...orders, _id: insertResult.insertedId });
+        const admins = await usersCollection.find({ role: "admin" }, { projection: { email: 1 } }).toArray();
+        const adminEmails = [...new Set(admins.map((a) => a.email).filter(Boolean))];
+        await sendNewOrderAdminEmail(adminEmails, placedOrder);
       } catch (err) {
         console.error("Failed to send new-order admin email:", err);
       }
 
-      const placedOrder = { ...orders, _id: insertResult.insertedId };
       await createNotification({
-        email: orders.email,
+        email,
         title: "Order placed",
         message: `Your order #${shortInvoiceId(placedOrder)} has been received and is awaiting confirmation.`,
         type: "order_placed",
@@ -706,7 +932,7 @@ async function run() {
     app.get("/orders", verifyJWT, async (req, res) => {
       const email = req.query.email;
       if (!email) {
-        res.send([]);
+        return res.send([]);
       }
 
       const decodedEmail = req.decoded.email;
@@ -720,6 +946,26 @@ async function run() {
       const result = await ordersCollection.find(query).toArray();
       res.send(result);
     });
+    // Sends a customer's status email (approve / canceled) at most once per
+    // order, even if an admin clicks twice or flips the status back and forth.
+    // The emailsSent.<status> flag is set atomically before sending, so two
+    // simultaneous requests can't both send; it's removed again if sending
+    // fails, so a later retry can still deliver it.
+    const sendStatusEmailOnce = async (order, status) => {
+      const flag = `emailsSent.${status}`;
+      const claim = await ordersCollection.updateOne(
+        { _id: order._id, [flag]: { $exists: false } },
+        { $set: { [flag]: new Date() } }
+      );
+      if (claim.modifiedCount === 0) return;
+      try {
+        await sendOrderStatusEmail(order, status);
+      } catch (err) {
+        console.error(`Failed to send ${status} email:`, err);
+        await ordersCollection.updateOne({ _id: order._id }, { $unset: { [flag]: "" } }).catch(() => {});
+      }
+    };
+
     // order approve - admin-only in the AllOrders.jsx UI, but that was never
     // enforced here: any logged-in customer could approve/cancel/deliver
     // *anyone's* order by calling these three endpoints directly.
@@ -738,11 +984,7 @@ async function run() {
         // awaited (not fire-and-forget) since this runs on a Vercel serverless
         // function - it can freeze right after the response is sent, killing
         // any un-awaited work. Failure here must not fail the status update itself.
-        try {
-          await sendOrderStatusEmail(order, "approve");
-        } catch (err) {
-          console.error("Failed to send approval email:", err);
-        }
+        await sendStatusEmailOnce(order, "approve");
         await createNotification({
           email: order.email,
           title: "Order approved",
@@ -766,11 +1008,7 @@ async function run() {
       const result = await ordersCollection.updateOne(filter, updateDoc);
       if (result.modifiedCount > 0) {
         const order = await ordersCollection.findOne(filter);
-        try {
-          await sendOrderStatusEmail(order, "canceled");
-        } catch (err) {
-          console.error("Failed to send cancellation email:", err);
-        }
+        await sendStatusEmailOnce(order, "canceled");
         await createNotification({
           email: order.email,
           title: "Order canceled",
@@ -946,42 +1184,6 @@ async function run() {
       }
     });
 
-    // order stats
-    // not used
-    app.get("/order-stats", verifyJWT, verifyAdmin, async (req, res) => {
-      const pipeline = [
-        {
-          $lookup: {
-            from: "menu",
-            localField: "menuItems",
-            foreignField: "_id",
-            as: "menuItemsData",
-          },
-        },
-
-        {
-          $unwind: "$menuItemsData",
-        },
-        {
-          $group: {
-            _id: "$menuItemsData.category",
-            count: { $sum: 1 },
-            total: { $sum: "$menuItemsData.price" },
-          },
-        },
-        {
-          $project: {
-            category: "$_id",
-            count: 1,
-            total: { $round: ["$total", 2] },
-            _id: 0,
-          },
-        },
-      ];
-      const result = await paymentCollection.aggregate(pipeline).toArray();
-      res.send(result);
-    });
-
     // Send a ping to confirm a successful connection
     await client.db("admin").command({ ping: 1 });
     console.log(
@@ -996,6 +1198,26 @@ run().catch(console.dir);
 
 app.get("/", (req, res) => {
   res.send("Book Ocean BD server running");
+});
+
+// Catches every error from the routes above (see wrapAsync near the top)
+// so a bad request gets an error response instead of crashing the server.
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err?.name === "BSONError" || err?.name === "BSONTypeError") {
+    return res.status(400).send({ error: true, message: "invalid id" });
+  }
+  if (err?.type === "entity.parse.failed") {
+    return res.status(400).send({ error: true, message: "invalid JSON" });
+  }
+  console.error(`[error] ${req.method} ${req.originalUrl}:`, err);
+  if (res.headersSent) return;
+  res.status(500).send({ error: true, message: "Something went wrong" });
+});
+
+// last line of defence - log instead of letting Node exit
+process.on("unhandledRejection", (err) => {
+  console.error("[unhandledRejection]", err);
 });
 app.listen(port, () => {
   console.log(`Book OCean BD server running ${port}`);

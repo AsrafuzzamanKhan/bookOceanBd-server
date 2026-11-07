@@ -80,4 +80,40 @@ function initFirebaseAdminLite(serviceAccount) {
   };
 }
 
-module.exports = { initFirebaseAdminLite };
+// Verifies a Firebase ID token (from the browser's user.getIdToken()) the
+// same way firebase-admin's verifyIdToken() does: RS256 signature checked
+// against Google's published securetoken certs, plus audience/issuer/expiry.
+// This is what proves the caller really signed in as that email - never
+// trust an email sent in a request body on its own.
+const CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+let certCache = { certs: null, expiresAt: 0 };
+
+async function getFirebaseCerts() {
+  if (certCache.certs && Date.now() < certCache.expiresAt) return certCache.certs;
+  const res = await fetch(CERTS_URL);
+  if (!res.ok) throw new Error(`Failed to fetch Firebase certs: ${res.status}`);
+  const certs = await res.json();
+  const maxAge = Number((res.headers.get("cache-control") || "").match(/max-age=(\d+)/)?.[1]) || 3600;
+  certCache = { certs, expiresAt: Date.now() + maxAge * 1000 };
+  return certs;
+}
+
+async function verifyFirebaseIdToken(idToken, projectId) {
+  if (typeof idToken !== "string" || !idToken) throw new Error("missing id token");
+  if (!projectId) throw new Error("Firebase project id not configured");
+  const decodedHeader = jwt.decode(idToken, { complete: true });
+  const kid = decodedHeader?.header?.kid;
+  if (!kid || decodedHeader.header.alg !== "RS256") throw new Error("invalid id token header");
+  const certs = await getFirebaseCerts();
+  const cert = certs[kid];
+  if (!cert) throw new Error("unknown id token key");
+  const decoded = jwt.verify(idToken, cert, {
+    algorithms: ["RS256"],
+    audience: projectId,
+    issuer: `https://securetoken.google.com/${projectId}`,
+  });
+  if (!decoded.sub || typeof decoded.email !== "string") throw new Error("id token has no user/email");
+  return decoded;
+}
+
+module.exports = { initFirebaseAdminLite, verifyFirebaseIdToken };
