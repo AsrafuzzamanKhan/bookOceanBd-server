@@ -7,6 +7,7 @@ require("dotenv").config();
 const { initFirebaseAdminLite, verifyFirebaseIdToken } = require("./firebaseAdminLite");
 const { sendOrderStatusEmail, sendNewOrderAdminEmail, sendPasswordResetEmail, sendVerificationEmail, shortInvoiceId } = require("./mailer");
 const { syncGoogleSheet, LOW_STOCK_THRESHOLD } = require("./googleSheetSync");
+const { registerPreorderRoutes } = require("./preorders");
 
 const BOOK_SHEET_URL = "https://docs.google.com/spreadsheets/d/1oJMLhYZrA4Rjiot65zuR75ZmTVrVqQmYDxUNwtNS3U4/edit?gid=0";
 
@@ -753,6 +754,172 @@ async function run() {
       res.send(result);
     });
 
+    // ---------------------------------------------------------------
+    // MCP server (Model Context Protocol) for AI agents - read-only.
+    // Streamable HTTP transport, stateless: every POST /mcp carries one
+    // JSON-RPC message (or a batch) and gets a JSON reply. Exposes the same
+    // catalogue lookups as the website's WebMCP tools. It can only READ
+    // books and public store info - no orders, carts, users or emails.
+    // Advertised by https://bookoceanbd.com/.well-known/mcp/server-card.json
+    // ---------------------------------------------------------------
+    const MCP_PROTOCOL_VERSION = "2025-06-18";
+    const MCP_SITE = "https://bookoceanbd.com";
+    const mcpSlug = (name) => String(name || "").replace(/\s/g, "_");
+    const mcpBook = (b) => ({
+      id: String(b._id),
+      title: b.name,
+      author: b.author,
+      category: b.category,
+      price_bdt: bookDiscountPrice(b),
+      list_price_bdt: Number(b.price) || 0,
+      in_stock: b.available !== "false" && bookDiscountPrice(b) > 0,
+      url: `${MCP_SITE}/book/${mcpSlug(b.name)}/${b._id}/`,
+    });
+    // publisher is often pasted from Amazon as "Publisher : X Publication date : Y"
+    const mcpPublisher = (value) => {
+      const raw = String(value || "").replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").replace(/^\s*publisher\s*:\s*/i, "");
+      const [publisher, published] = raw.split(/\s*publication date\s*:\s*/i);
+      return { publisher: publisher?.trim() || undefined, published: published?.trim() || undefined };
+    };
+    const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const MCP_TOOLS = [
+      {
+        name: "search_books",
+        description: "Search the Book Ocean BD catalogue (original print books sold in Bangladesh) by title, author or category. Returns books with price in BDT, stock status and page URL.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Words from the title or author, e.g. \"harry potter\"." },
+            category: { type: "string", description: "Optional category, e.g. \"fantasy\", \"manga\", \"islamic\"." },
+            in_stock_only: { type: "boolean", description: "Only books that can be ordered now." },
+            limit: { type: "number", description: "Maximum results, 1-50 (default 10)." },
+          },
+          required: ["query"],
+        },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+      },
+      {
+        name: "get_book_details",
+        description: "Full details of one book by id (from search_books): description, publisher, pages, language, ISBN, price and stock.",
+        inputSchema: { type: "object", properties: { id: { type: "string", description: "Book id" } }, required: ["id"] },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+      },
+      {
+        name: "list_categories",
+        description: "All book categories with the number of books in each and the category page URL.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+      },
+      {
+        name: "get_store_info",
+        description: "Store information: delivery areas and times, payment, returns, pre-orders and contact details.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+      },
+    ];
+    const mcpText = (data, isError = false) => ({
+      content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+      structuredContent: Array.isArray(data) ? { items: data } : data,
+      ...(isError ? { isError: true } : {}),
+    });
+    const mcpCallTool = async (name, args = {}) => {
+      if (name === "search_books") {
+        const words = String(args.query || "").trim().split(/\s+/).filter(Boolean).slice(0, 8);
+        if (!words.length) return mcpText({ error: "query is required" }, true);
+        const filter = { $and: words.map((w) => ({ $or: [{ name: { $regex: escapeRegex(w), $options: "i" } }, { author: { $regex: escapeRegex(w), $options: "i" } }] })) };
+        if (args.category) filter.category = { $regex: `^${escapeRegex(String(args.category).trim())}$`, $options: "i" };
+        const limit = Math.min(Math.max(parseInt(args.limit, 10) || 10, 1), 50);
+        const found = await booksCollection
+          .find(filter, { projection: { name: 1, author: 1, category: 1, price: 1, discount: 1, available: 1 } })
+          .limit(200)
+          .toArray();
+        const results = found.map(mcpBook)
+          .filter((b) => !args.in_stock_only || b.in_stock)
+          .sort((a, b) => Number(b.in_stock) - Number(a.in_stock))
+          .slice(0, limit);
+        return mcpText({ count: results.length, results });
+      }
+      if (name === "get_book_details") {
+        if (!ObjectId.isValid(String(args.id || ""))) return mcpText({ error: "invalid id" }, true);
+        const b = await booksCollection.findOne({ _id: new ObjectId(String(args.id)) });
+        if (!b) return mcpText({ error: "book not found" }, true);
+        return mcpText({
+          ...mcpBook(b),
+          description: String(b.description || "").replace(/\s+/g, " ").trim().slice(0, 2000),
+          format: b.cover, pages: b.page, language: b.language, ...mcpPublisher(b.publisher),
+          isbn10: b.isbn10, isbn13: b.isbn13, quantity_available: b.quantity,
+        });
+      }
+      if (name === "list_categories") {
+        const rows = await booksCollection.aggregate([
+          { $group: { _id: { $toLower: "$category" }, books: { $sum: 1 } } },
+          { $sort: { books: -1 } },
+        ]).toArray();
+        return mcpText(rows.filter((r) => r._id).map((r) => ({ name: r._id, books: r.books, url: `${MCP_SITE}/books/${encodeURIComponent(r._id)}/` })));
+      }
+      if (name === "get_store_info") {
+        return mcpText({
+          name: "Book Ocean BD", website: MCP_SITE, country: "Bangladesh", currency: "BDT",
+          payment: "Cash on delivery",
+          delivery: "Nationwide. About 72 hours inside Dhaka, 3-4 days outside Dhaka.",
+          returns: "Within 5 days if a book arrives damaged or the wrong item is received.",
+          preorders: "Books not in stock can be pre-ordered from Amazon via Facebook Messenger (m.me/bookoceanbd).",
+          address: "Ullon Bazar, Rampura, Dhaka, Bangladesh",
+          contact: { phone: "+8801568175528", email: "info@bookoceanbd.com", messenger: "https://m.me/bookoceanbd" },
+          pages: ["about", "contact", "terms", "privacy"].map((p) => `${MCP_SITE}/${p}/`),
+        });
+      }
+      return null;
+    };
+    const mcpHandle = async (msg) => {
+      const reply = (result) => ({ jsonrpc: "2.0", id: msg.id, result });
+      const fail = (code, message) => ({ jsonrpc: "2.0", id: msg.id ?? null, error: { code, message } });
+      if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return fail(-32600, "Invalid Request");
+      const isNotification = msg.id === undefined;
+      if (isNotification) return null; // e.g. notifications/initialized - nothing to send back
+      switch (msg.method) {
+        case "initialize":
+          return reply({
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: "bookoceanbd", title: "Book Ocean BD", version: "1.0.0" },
+            instructions: "Read-only catalogue of Book Ocean BD, an online shop for original print books in Bangladesh. Prices are in BDT; orders are cash on delivery and are placed on https://bookoceanbd.com.",
+          });
+        case "ping":
+          return reply({});
+        case "tools/list":
+          return reply({ tools: MCP_TOOLS });
+        case "tools/call": {
+          const result = await mcpCallTool(msg.params?.name, msg.params?.arguments || {});
+          return result ? reply(result) : fail(-32602, `Unknown tool: ${msg.params?.name}`);
+        }
+        default:
+          return fail(-32601, `Method not found: ${msg.method}`);
+      }
+    };
+    app.post("/mcp", async (req, res) => {
+      const body = req.body;
+      const replies = (Array.isArray(body) ? await Promise.all(body.map(mcpHandle)) : [await mcpHandle(body)]).filter(Boolean);
+      if (replies.length === 0) return res.status(202).end();
+      res.set("MCP-Protocol-Version", MCP_PROTOCOL_VERSION);
+      res.json(Array.isArray(body) ? replies : replies[0]);
+    });
+    // server card next to the endpoint (where SEP-2127 recommends it); the
+    // website also publishes one at /.well-known/mcp/server-card.json
+    app.get("/mcp/server-card", (req, res) => {
+      res.json({
+        name: "bookoceanbd",
+        title: "Book Ocean BD",
+        version: "1.0.0",
+        description: "Read-only catalogue of Book Ocean BD, an online shop for original print books in Bangladesh: search books, book details with prices in BDT, categories and store policies.",
+        websiteUrl: MCP_SITE,
+        remotes: [{ type: "streamable-http", url: "https://book-ocean-bd-server.vercel.app/mcp" }],
+        supportedProtocolVersions: [MCP_PROTOCOL_VERSION],
+      });
+    });
+    // no server-to-client stream on this stateless server
+    app.get("/mcp", (req, res) => res.status(405).set("Allow", "POST").send({ error: true, message: "Use POST" }));
+
     // reviews
     app.get("/reviews", async (req, res) => {
       const result = await reviewsCollection.find().toArray();
@@ -834,6 +1001,11 @@ async function run() {
           if (!book) {
             await releaseClaim();
             return res.status(400).send({ error: true, message: `"${line.name || "A book"}" is no longer available.` });
+          }
+          // a book with no price set would otherwise be ordered for ৳0
+          if (!(bookDiscountPrice(book) > 0)) {
+            await releaseClaim();
+            return res.status(400).send({ error: true, message: `"${book.name}" can't be ordered online right now. Please message us.` });
           }
           const { orderClaim, ...lineFields } = line;
           cart.push({
@@ -1182,6 +1354,19 @@ async function run() {
         console.error("[cron sync-google-sheet] failed:", err);
         res.status(500).send({ error: true, message: err.message });
       }
+    });
+
+    // pre-order requests, quotes and settings (see preorders.js)
+    registerPreorderRoutes(app, {
+      db: client.db("bookOceanBdDB"),
+      verifyJWT,
+      verifyAdmin,
+      usersCollection,
+      ordersCollection,
+      booksCollection,
+      rateLimitsCollection: emailRateLimitsCollection,
+      createNotification,
+      notifyAdmins,
     });
 
     // Send a ping to confirm a successful connection

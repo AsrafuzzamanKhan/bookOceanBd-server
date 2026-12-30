@@ -534,4 +534,29 @@ async function sendVerificationEmail(toEmail, verifyLink) {
   });
 }
 
-module.exports = { sendOrderStatusEmail, sendNewOrderAdminEmail, sendPasswordResetEmail, sendVerificationEmail, shortInvoiceId };
+// A book someone asked about ("Tell me when it's back") is in stock again.
+// Sent only when an admin presses "Email the people waiting" - never on its own.
+function buildBackInStockHtml({ name, bookName, bookUrl }) {
+  return buildLayout(`
+    <p style="margin: 0 0 12px; font-size: 20px; font-weight: 700; color:${C.ink};">Good news: it's back in stock</p>
+    <p>Hello ${escapeHtml(name || "there")},</p>
+    <p>You asked us to tell you when <strong>${escapeHtml(bookName)}</strong> was back. It's in stock now, while copies last.</p>
+    ${button(bookUrl, "View the book")}
+    <p style="font-size: 13px; color:${C.muted};">Cash on delivery across Bangladesh. You're getting this one-time email because you asked to be told about this book.</p>
+  `, { preheader: `${bookName} is back in stock` });
+}
+
+async function sendBackInStockEmail(toEmail, { name, bookName, bookUrl }) {
+  if (!isConfigured) return false;
+  await transporter.sendMail({
+    from: FROM,
+    to: toEmail,
+    subject: `Back in stock: ${String(bookName).slice(0, 80)}`,
+    html: buildBackInStockHtml({ name, bookName, bookUrl }),
+    text: `Hello ${name || "there"},\n\n${bookName} is back in stock: ${bookUrl}\n\nBook Ocean BD`,
+    attachments: LOGO_ATTACHMENT,
+  });
+  return true;
+}
+
+module.exports = { sendOrderStatusEmail, sendNewOrderAdminEmail, sendPasswordResetEmail, sendVerificationEmail, shortInvoiceId, sendBackInStockEmail, isEmailConfigured: isConfigured, SITE_URL };
