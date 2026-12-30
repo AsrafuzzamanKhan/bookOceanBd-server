@@ -105,7 +105,7 @@ function createPayments({ db, preorders }) {
 
     const notifyCustomer = (p, title, message) => {
       if (!p.customer?.email) return;
-      createNotification({ email: p.customer.email, title, message: `${p.number}: ${message}`, type: "preorder_payment", link: `/pre-order/status/${p.number}` });
+      createNotification({ email: p.customer.email, title, message: `${p.number}: ${message}`, type: "preorder_payment", link: `/pre-order/status/?n=${p.number}` });
     };
 
     // ---------- customer: send the TrxID ----------

@@ -447,7 +447,7 @@ function registerPreorderRoutes(app, deps) {
           title: "New pre-order request",
           message: `${doc.number}: ${bookText.slice(0, 80)}`,
           type: "admin_preorder_request",
-          link: `/dashboard/preorders/${result.insertedId}`,
+          link: `/dashboard/preorder/?id=${result.insertedId}`,
         });
         // a pass so the person who sent it can open the status page right away
         const pass = jwt.sign({ kind: "preorder-pass", number: doc.number }, PASS_SECRET, { expiresIn: "2h" });
@@ -563,7 +563,7 @@ function registerPreorderRoutes(app, deps) {
       title: "Pre-order quote accepted",
       message: `${p.number}: ${p.request.bookText.slice(0, 60)}`,
       type: "admin_preorder_accepted",
-      link: `/dashboard/preorders/${p._id}`,
+      link: `/dashboard/preorder/?id=${p._id}`,
     });
     res.send(customerView(result, await getSettings()));
   });
@@ -610,7 +610,7 @@ function registerPreorderRoutes(app, deps) {
       title: "Pre-order cancelled by customer",
       message: `${p.number}: ${p.request.bookText.slice(0, 60)}`,
       type: "admin_preorder_cancelled",
-      link: `/dashboard/preorders/${p._id}`,
+      link: `/dashboard/preorder/?id=${p._id}`,
     });
     res.send(customerView(result, await getSettings()));
   });
@@ -764,7 +764,7 @@ function registerPreorderRoutes(app, deps) {
         title: "Your pre-order quote is ready",
         message: `${p.number}: please check the price and accept it before it expires.`,
         type: "preorder_quote",
-        link: `/pre-order/status/${p.number}`,
+        link: `/pre-order/status/?n=${p.number}`,
       });
     }
     res.send(result);
@@ -798,7 +798,7 @@ function registerPreorderRoutes(app, deps) {
         title: `Pre-order ${STATUS_TITLE[to] || "updated"}`,
         message: `${p.number}: ${p.request.bookText.slice(0, 60)}`,
         type: "preorder_status",
-        link: `/pre-order/status/${p.number}`,
+        link: `/pre-order/status/?n=${p.number}`,
       });
     }
     return { result };
@@ -959,7 +959,7 @@ function registerPreorderRoutes(app, deps) {
         title: "Your pre-order is delayed",
         message: `${p.number}: new estimated arrival dates are on the status page.`,
         type: "preorder_status",
-        link: `/pre-order/status/${p.number}`,
+        link: `/pre-order/status/?n=${p.number}`,
       });
     }
     res.send({ ...result, allowedStatusChanges: (TRANSITIONS[result.status] || []).filter((s) => ADMIN_STATUS_TARGETS.includes(s)) });
